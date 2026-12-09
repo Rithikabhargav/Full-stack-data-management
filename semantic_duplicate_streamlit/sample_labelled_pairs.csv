@@ -1,0 +1,11 @@
+text_a,text_b,duplicate
+I was charged twice for my monthly account fee.,My bank deducted the monthly account fee two times.,1
+I was charged twice for my monthly account fee.,I received a duplicate charge for the monthly account fee.,1
+I cannot access my online banking account.,I am unable to sign in to online banking.,1
+The mobile app keeps crashing when I try to log in.,I cannot access my online banking account.,0
+My debit card was stolen and I need a replacement.,I was charged an unexpected international transaction fee.,0
+I received a duplicate charge for the monthly account fee.,My debit card was stolen and I need a replacement.,0
+I am unable to sign in to online banking.,I was charged an unexpected international transaction fee.,0
+I cannot access my online banking account.,My debit card was stolen and I need a replacement.,0
+I was charged twice for my monthly account fee.,The mobile app keeps crashing when I try to log in.,0
+My bank deducted the monthly account fee two times.,I received a duplicate charge for the monthly account fee.,1
