@@ -1,0 +1,14 @@
+streamlit>=1.50
+pandas>=2.2
+numpy>=1.26
+scikit-learn>=1.5
+torch>=2.2
+sentence-transformers>=2.7
+altair>=5
+openpyxl>=3.1
+pyarrow>=15.0
+matplotlib>=3.8
+seaborn>=0.13
+kagglehub>=0.3
+psutil>=5.9
+tensorboard>=2.16
