@@ -4,6 +4,7 @@ numpy>=1.26
 scikit-learn>=1.5
 torch>=2.2
 sentence-transformers>=2.7
+anthropic>=2.19
 altair>=5
 openpyxl>=3.1
 pyarrow>=15.0
