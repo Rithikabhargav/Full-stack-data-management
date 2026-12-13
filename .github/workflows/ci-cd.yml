@@ -1,0 +1,91 @@
+# Pull request: tests, build both images, smoke-test the containers.
+# Push to the default branch: the same, then push the images to Azure Container Registry and update the apps.
+name: ci-cd
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Find the application folder
+        run: echo "APP_DIR=$(dirname "$(git ls-files | grep -E '(^|/)Dockerfile$' | head -n 1)")" >> "$GITHUB_ENV"
+      - name: Install
+        run: |
+          cd "$APP_DIR"
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2"
+          pip install -r requirements-api.txt -r requirements-dev.txt
+      - name: Tests
+        run: cd "$APP_DIR" && python -m pytest tests -q
+
+  build-and-deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # sign in to Azure without a stored password (OIDC)
+    env:
+      DEPLOY: ${{ github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch && vars.AZURE_CLIENT_ID != '' }}
+      ACR: ${{ vars.ACR_NAME }}
+      RG: ${{ vars.AZURE_RG }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Find the application folder
+        run: echo "APP_DIR=$(dirname "$(git ls-files | grep -E '(^|/)Dockerfile$' | head -n 1)")" >> "$GITHUB_ENV"
+      - name: Build images
+        run: |
+          cd "$APP_DIR"
+          docker build --target api -t dq-api:ci .
+          docker build --target ui -t dq-ui:ci .
+      - name: Smoke-test the containers
+        run: |
+          cd "$APP_DIR"
+          docker run -d --name api -p 8000:8000 dq-api:ci
+          docker run -d --name ui -p 8501:8501 dq-ui:ci
+          for url in http://127.0.0.1:8000/health http://127.0.0.1:8501/_stcore/health; do
+            curl --retry 60 --retry-delay 3 --retry-all-errors -fsS "$url"
+            echo
+          done
+          curl -fsS -F file=@sample_data/ag_news_dirty_sample.csv -F valid_labels=1,2,3,4 \
+            -o /tmp/audit.json http://127.0.0.1:8000/v1/audit
+          python3 -c "import json; r = json.load(open('/tmp/audit.json')); print(r['overall'], r['grade']); assert r['rows'] == 7866 and r['grade'] == 'B'"
+      - name: Container logs
+        if: failure()
+        run: |
+          docker logs api || true
+          docker logs ui || true
+      - name: Sign in to Azure
+        if: env.DEPLOY == 'true'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Push images and update the apps
+        if: env.DEPLOY == 'true'
+        run: |
+          az extension add --name containerapp --upgrade --yes
+          az acr login --name "$ACR"
+          for name in dq-api dq-ui; do
+            image="$ACR.azurecr.io/$name"
+            docker tag "$name:ci" "$image:$GITHUB_SHA"
+            docker tag "$name:ci" "$image:latest"
+            docker push "$image:$GITHUB_SHA"
+            docker push "$image:latest"
+            found=$(az containerapp list -g "$RG" --query "[?name=='$name'].name" -o tsv)
+            if [ -n "$found" ]; then
+              az containerapp update -n "$name" -g "$RG" --image "$image:$GITHUB_SHA" -o none
+            else
+              echo "::notice::$name does not exist yet. Run deploy/2_create_apps.sh once."
+            fi
+          done
