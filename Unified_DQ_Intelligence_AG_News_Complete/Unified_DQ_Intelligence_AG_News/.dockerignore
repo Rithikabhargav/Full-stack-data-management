@@ -1,0 +1,16 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.pytest_cache/
+.env
+.streamlit/secrets.toml
+data/
+runs/
+reports/
+tests/
+scripts/
+*.html
+*.md
+!README.md

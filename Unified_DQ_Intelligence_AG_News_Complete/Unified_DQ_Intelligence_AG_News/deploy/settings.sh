@@ -1,0 +1,10 @@
+# Shared names for the deploy scripts. Override the region with: LOCATION=eastus bash deploy/1_azure_setup.sh
+LOCATION="${LOCATION:-canadacentral}"
+RG="${RG:-dq-rg}"
+SUB_ID="$(az account show --query id -o tsv)"
+SUFFIX="$(printf '%s' "$SUB_ID" | tr -d '-' | cut -c1-8)"
+ACR_NAME="dqacr${SUFFIX}"   # must be globally unique
+KV_NAME="dqkv${SUFFIX}"     # must be globally unique
+ENV_NAME="dq-env"
+RUNTIME_IDENTITY="dq-runtime"   # used by the running apps: pull images, read secrets
+DEPLOY_IDENTITY="dq-github"     # used by GitHub Actions: push images, update apps
