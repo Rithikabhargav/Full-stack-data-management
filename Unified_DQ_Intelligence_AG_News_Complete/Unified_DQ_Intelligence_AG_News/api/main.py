@@ -15,6 +15,7 @@ Docs:         http://localhost:8000/docs
 """
 from __future__ import annotations
 
+import hmac
 import io
 import os
 import sys
@@ -24,8 +25,9 @@ from typing import Literal
 
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Security, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -62,6 +64,20 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="DQ-Recommender API", version="1.1.0", lifespan=lifespan,
               description="Data quality audit and semantic duplicate review for text datasets.")
+
+
+# ---------------------------------------------------------------- access control
+api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+def require_token(key: str | None = Security(api_key_header)):
+    """When DQ_API_TOKEN is set (public deployments), every /v1 call must send it as X-API-Key."""
+    token = os.environ.get("DQ_API_TOKEN")
+    if token and not (key and hmac.compare_digest(key.encode(), token.encode())):
+        raise HTTPException(401, "Missing or wrong X-API-Key header.")
+
+
+PROTECTED = [Depends(require_token)]
 
 
 # ---------------------------------------------------------------- schemas
@@ -125,7 +141,7 @@ def health():
             "startup_seconds": STATE.get("startup_seconds")}
 
 
-@app.post("/v1/duplicates/candidates")
+@app.post("/v1/duplicates/candidates", dependencies=PROTECTED)
 async def candidates(req: CandidateRequest):
     _check_texts(req.texts)
     cand = await run_in_threadpool(semantic.generate_semantic_candidates, req.texts, req.threshold, req.top_k,
@@ -133,7 +149,7 @@ async def candidates(req: CandidateRequest):
     return {"pairs": _records(cand), "count": len(cand)}
 
 
-@app.post("/v1/duplicates/judge")
+@app.post("/v1/duplicates/judge", dependencies=PROTECTED)
 async def judge(req: JudgeRequest):
     j = _judge(req.examples)
     pairs = pd.DataFrame([p.model_dump() for p in req.pairs])
@@ -144,7 +160,7 @@ async def judge(req: JudgeRequest):
     return {"decisions": _records(pd.concat([pairs, out], axis=1)), "usage": vars(j.usage)}
 
 
-@app.post("/v1/duplicates/review")
+@app.post("/v1/duplicates/review", dependencies=PROTECTED)
 async def review(req: ReviewRequest):
     _check_texts(req.texts)
     j = _judge(req.labelled_pairs) if req.use_llm else None  # fail fast (503) before any work if the LLM is not set up
@@ -168,7 +184,7 @@ async def review(req: ReviewRequest):
             "llm_usage": vars(j.usage) if j else None, "lr_trained": lr_prob is not None}
 
 
-@app.post("/v1/audit")
+@app.post("/v1/audit", dependencies=PROTECTED)
 async def audit(file: UploadFile = File(...), text_cols: str | None = Form(None), label_col: str | None = Form(None),
                 valid_labels: str | None = Form(None), max_rows: int = Form(20000)):
     from dq.profiler import combined_text, detect_label_column, detect_text_columns, profile_dataset

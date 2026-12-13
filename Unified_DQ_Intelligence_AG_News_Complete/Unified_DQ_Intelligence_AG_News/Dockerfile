@@ -39,6 +39,8 @@ COPY app.py .
 COPY .streamlit/ .streamlit/
 COPY sample_data/ sample_data/
 USER dq
+# /app is read-only for this user, so the LLM decision cache must live in /data
+ENV DQ_LLM_CACHE=/data/llm_judge_cache.jsonl
 EXPOSE 8501
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health').status == 200 else 1)"

@@ -6,6 +6,7 @@ measure how much they help a downstream model.
 
 Run locally:  streamlit run app.py
 """
+import hmac
 import html
 import io
 import json
@@ -62,6 +63,13 @@ def go_to_agent():
 
 
 st.set_page_config(page_title="DQ-Recommender", page_icon=":material/fact_check:", layout="wide")
+UI_PASSWORD = os.environ.get("DQ_UI_PASSWORD")
+if UI_PASSWORD:  # public deployments: keep strangers from spending the API credit
+    typed = st.text_input("Password", type="password")
+    if not hmac.compare_digest(typed.encode(), UI_PASSWORD.encode()):
+        if typed:
+            st.error("Wrong password.")
+        st.stop()
 try:
     with open(os.path.join(ARTIFACTS, "config.json"), encoding="utf-8") as f:
         MODEL_INFO = json.load(f)
