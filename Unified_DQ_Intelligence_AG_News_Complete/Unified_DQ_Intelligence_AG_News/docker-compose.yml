@@ -1,0 +1,30 @@
+# Local / single-host deployment: API on :8000, Streamlit UI on :8501.
+#   cp .env.example .env    (add ANTHROPIC_API_KEY to enable the LLM review)
+#   docker compose up --build
+services:
+  api:
+    build: { context: ., target: api }
+    image: dq-recommender-api:latest
+    ports: ["8000:8000"]
+    env_file: [{ path: .env, required: false }]
+    volumes: [llm-cache:/data]
+    deploy:
+      resources:
+        limits: { memory: 3g }
+    restart: unless-stopped
+
+  ui:
+    build: { context: ., target: ui }
+    image: dq-recommender-ui:latest
+    ports: ["8501:8501"]
+    env_file: [{ path: .env, required: false }]
+    environment:
+      DQ_LLM_CACHE: /data/llm_judge_cache.jsonl
+    volumes: [llm-cache:/data]
+    deploy:
+      resources:
+        limits: { memory: 4g }
+    restart: unless-stopped
+
+volumes:
+  llm-cache:

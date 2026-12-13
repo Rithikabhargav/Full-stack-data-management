@@ -43,6 +43,12 @@ Open the local URL printed by Streamlit (normally http://localhost:8501).
 - Displayed training metrics are diagnostics, not held-out generalization performance.
 - Predictions are recommendations. Human approval is required before deleting, merging or relabelling records.
 
+## LLM review, semantic-duplicate benchmark and deployment
+- **LLM review** (Semantic duplicates tab): Claude settles the candidate pairs that the normalisation rule and Logistic Regression cannot, names the duplicate pattern, and sends only low-confidence pairs to the human queue. Needs `ant auth login` or `ANTHROPIC_API_KEY`; without it, those pairs go to the human queue as before. Details: `SEMANTIC_DUPLICATES_LLM.md`.
+- **Semantic-duplicate benchmark**: select **AG News semantic duplicate benchmark** in the sidebar. Build: `python scripts/build_semantic_dup_dataset.py`. Evaluate: `python scripts/evaluate_semantic_dups.py` (add `--llm on` to include the LLM). Results: `reports/semantic_dup_benchmark.md`.
+- **REST API and Docker**: `uvicorn api.main:app --port 8000` (docs at `/docs`), or `docker compose up --build` for API plus UI. Strategy and sizing: `DEPLOYMENT_STRATEGY.md`.
+- **Tests**: `python -m pytest tests` (offline, no API key needed).
+
 ## Runtime and troubleshooting
 - CPU inference is supported; a GPU is not required. The full injected AG News set has 7,866 rows, so Sentence-BERT candidate generation may take several minutes on CPU. You can reduce the maximum-record slider if needed.
 - Use Python 3.10 or 3.11 in a fresh virtual environment if dependency installation fails.

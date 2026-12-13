@@ -6,6 +6,7 @@ measure how much they help a downstream model.
 
 Run locally:  streamlit run app.py
 """
+import hmac
 import html
 import io
 import json
@@ -15,12 +16,10 @@ import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
-from sklearn.neighbors import NearestNeighbors
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import LogisticRegression
-from sentence_transformers import SentenceTransformer
 
+from dq import semantic
+from dq.llm_judge import (DEFAULT_EFFORT, DEFAULT_MODEL, LLMDuplicateJudge, RoutingPolicy,
+                          pattern_summary, route_pairs, routing_summary, select_examples)
 from dq.agent import (MISLABEL_POLICIES, PreprocessingAgent, agent_markdown, downstream_impact, stepwise_impact,
                       steps_frame)
 from dq.dl_checks import DLChecker
@@ -33,7 +32,9 @@ REFERENCE = os.path.join(HERE, "sample_data", "ag_news_reference.csv")
 SAMPLES = {
     "AG News test set with injected issues (demo)": os.path.join(HERE, "sample_data", "ag_news_dirty_sample.csv"),
     "Original AG News test set": os.path.join(HERE, "sample_data", "ag_news_test.csv"),
+    "AG News semantic duplicate benchmark": os.path.join(HERE, "sample_data", "ag_news_semantic_dup_sample.csv"),
 }
+SEMANTIC_GOLD = os.path.join(HERE, "sample_data", "ag_news_semantic_dup_pairs.csv")
 ACTION_LABELS = {
     "standardise_missing": "Standardise disguised missing values", "drop_useless_columns": "Drop constant / ID columns",
     "drop_empty_text": "Drop rows with no text", "drop_invalid_labels": "Drop missing / invalid labels",
@@ -62,6 +63,13 @@ def go_to_agent():
 
 
 st.set_page_config(page_title="DQ-Recommender", page_icon=":material/fact_check:", layout="wide")
+UI_PASSWORD = os.environ.get("DQ_UI_PASSWORD")
+if UI_PASSWORD:  # public deployments: keep strangers from spending the API credit
+    typed = st.text_input("Password", type="password")
+    if not hmac.compare_digest(typed.encode(), UI_PASSWORD.encode()):
+        if typed:
+            st.error("Wrong password.")
+        st.stop()
 try:
     with open(os.path.join(ARTIFACTS, "config.json"), encoding="utf-8") as f:
         MODEL_INFO = json.load(f)
@@ -138,44 +146,18 @@ def load_reference():
 
 
 @st.cache_resource(show_spinner="Loading Sentence-BERT for semantic duplicate detection...")
-def load_sentence_model(model_name="sentence-transformers/all-MiniLM-L6-v2"):
-    return SentenceTransformer(model_name)
+def load_sentence_model(model_name=semantic.DEFAULT_SENTENCE_MODEL):
+    return semantic.load_sentence_model(model_name)
 
 
-def duplicate_pair_features(text_a, text_b, cosine_similarity):
-    a, b = str(text_a).lower().strip(), str(text_b).lower().strip()
-    ta, tb = set(a.split()), set(b.split())
-    union = ta | tb
-    jaccard = len(ta & tb) / len(union) if union else 0.0
-    length_ratio = min(len(a), len(b)) / max(len(a), len(b), 1)
-    return [float(cosine_similarity), jaccard, length_ratio, float(a == b)]
+def generate_semantic_candidates(texts, threshold=0.82, top_k=10):
+    return semantic.generate_semantic_candidates(texts, threshold, top_k, model=load_sentence_model(),
+                                                 show_progress_bar=True)
 
 
-def generate_semantic_candidates(texts, threshold=0.82, top_k=10, model_name="sentence-transformers/all-MiniLM-L6-v2"):
-    cleaned = [str(x).strip() if pd.notna(x) else "" for x in texts]
-    valid = [i for i, x in enumerate(cleaned) if x]
-    if len(valid) < 2:
-        raise ValueError("At least two non-empty text records are required.")
-    model = load_sentence_model(model_name)
-    vectors = model.encode([cleaned[i] for i in valid], convert_to_numpy=True, normalize_embeddings=True,
-                           show_progress_bar=True, batch_size=64)
-    k = min(int(top_k) + 1, len(valid))
-    nn = NearestNeighbors(n_neighbors=k, metric="cosine", algorithm="brute", n_jobs=-1).fit(vectors)
-    distances, indices = nn.kneighbors(vectors)
-    rows, seen = [], set()
-    for i, (neighbours, dists) in enumerate(zip(indices, distances)):
-        for j_local, dist in zip(neighbours[1:], dists[1:]):
-            a, b = sorted((valid[i], valid[int(j_local)]))
-            score = float(1.0 - dist)
-            if a == b or score < threshold or (a, b) in seen:
-                continue
-            seen.add((a, b))
-            rows.append({"row_a": a, "row_b": b, "cosine_similarity": score,
-                         "text_a": cleaned[a], "text_b": cleaned[b]})
-    out = pd.DataFrame(rows, columns=["row_a", "row_b", "cosine_similarity", "text_a", "text_b"])
-    if len(out):
-        out = out.sort_values("cosine_similarity", ascending=False).reset_index(drop=True)
-    return out
+@st.cache_data(show_spinner=False)
+def load_semantic_gold():
+    return pd.read_csv(SEMANTIC_GOLD) if os.path.exists(SEMANTIC_GOLD) else None
 
 
 def esc(x):
@@ -699,7 +681,7 @@ if page == NAV[5]:
 if page == NAV[6]:
     st.markdown("#### Semantic duplicate detection")
     st.write("Find articles that express the same underlying story even when their wording differs. This module uses the same AG News rows selected in the sidebar and complements the exact-duplicate checks in the statistical profiler.")
-    st.caption("Sentence-BERT embeddings → cosine-similarity candidate generation → human review → Logistic Regression")
+    st.caption("Sentence-BERT embeddings → cosine-similarity candidate generation → human review → Logistic Regression → LLM review of the uncertain pairs")
     dup_text_col = st.selectbox("Text field for duplicate comparison", ["Combined title + description"] + list(prof["text_cols"]), index=0)
     dup_limit = st.slider("Maximum records for semantic comparison", 500, min(10000, max(500, len(df))),
                           min(10000, max(500, len(df))), 500)
@@ -710,7 +692,7 @@ if page == NAV[6]:
     else:
         dup_texts = df[dup_text_col].fillna("").astype(str)
     dup_texts = dup_texts.iloc[:dup_limit].reset_index(drop=True)
-    st.info(f"Comparing {len(dup_texts):,} records from **{name}**. For the injected-flaw demo, select **AG News test set with injected issues (demo)** in the Data sidebar.")
+    st.info(f"Comparing {len(dup_texts):,} records from **{name}**. For the injected-flaw demo, select **AG News test set with injected issues (demo)**; for a labelled semantic-duplicate test, select **AG News semantic duplicate benchmark** in the Data sidebar.")
     dup_signature = (name, len(df), tuple(prof["text_cols"]), dup_text_col, dup_limit, dup_threshold, dup_top_k)
     if st.button("Generate semantic duplicate candidates", type="primary", key="generate_semantic_candidates"):
         try:
@@ -721,6 +703,8 @@ if page == NAV[6]:
             st.session_state["semantic_labels"] = cand[["text_a", "text_b"]].assign(duplicate="")
             st.session_state.pop("semantic_model", None)
             st.session_state.pop("semantic_predictions", None)
+            st.session_state.pop("semantic_routed", None)
+            st.session_state.pop("semantic_review_editor", None)
             st.success(f"Generated {len(cand):,} candidate pairs.")
         except Exception as exc:
             st.error(f"Candidate generation failed: {exc}")
@@ -760,19 +744,14 @@ if page == NAV[6]:
             if st.button("Train Logistic Regression", key="train_semantic_lr", type="primary",
                          disabled=(len(lab) < 2 or pos == 0 or neg == 0)):
                 try:
-                    model = load_sentence_model()
-                    vec = model.encode(lab["text_a"].astype(str).tolist() + lab["text_b"].astype(str).tolist(),
-                                       convert_to_numpy=True, normalize_embeddings=True, show_progress_bar=False)
-                    n = len(lab); sims = np.sum(vec[:n] * vec[n:], axis=1)
-                    X = np.asarray([duplicate_pair_features(a, b, sim) for a, b, sim in
-                                    zip(lab.text_a, lab.text_b, sims)], dtype=float)
+                    sims = semantic.pair_cosine(lab.text_a, lab.text_b, load_sentence_model())
                     y = lab.duplicate.astype(int).to_numpy()
-                    clf = Pipeline([("scale", StandardScaler()), ("logistic", LogisticRegression(
-                        class_weight="balanced", max_iter=1000, random_state=42))])
-                    clf.fit(X, y)
+                    clf = semantic.train_duplicate_classifier(lab.text_a, lab.text_b, y, cosine=sims)
+                    train_pred = (semantic.predict_duplicate_probability(clf, lab.text_a, lab.text_b, sims) >= 0.5)
+                    from sklearn.metrics import f1_score
                     st.session_state["semantic_model"] = clf
                     st.session_state["semantic_train_metrics"] = {"n": len(y), "positive": int(y.sum()),
-                        "negative": int((y == 0).sum()), "f1": float(__import__("sklearn.metrics", fromlist=["f1_score"]).f1_score(y, clf.predict(X), zero_division=0))}
+                        "negative": int((y == 0).sum()), "f1": float(f1_score(y, train_pred.astype(int), zero_division=0))}
                     st.success("Logistic Regression trained from the reviewed pairs.")
                 except Exception as exc:
                     st.error(f"Training failed: {exc}")
@@ -782,10 +761,10 @@ if page == NAV[6]:
                 st.warning("Please include at least one duplicate and one non-duplicate label.")
             if "semantic_model" in st.session_state:
                 clf = st.session_state["semantic_model"]
-                Xc = np.asarray([duplicate_pair_features(a, b, sim) for a, b, sim in
-                    zip(cand.text_a, cand.text_b, cand.cosine_similarity)], dtype=float)
-                pred = cand.copy(); pred["duplicate_probability"] = clf.predict_proba(Xc)[:, 1]
-                pred["prediction"] = np.where(clf.predict(Xc) == 1, "Duplicate", "Not duplicate")
+                pred = cand.copy()
+                pred["duplicate_probability"] = semantic.predict_duplicate_probability(
+                    clf, cand.text_a, cand.text_b, cand.cosine_similarity)
+                pred["prediction"] = np.where(pred["duplicate_probability"] >= 0.5, "Duplicate", "Not duplicate")
                 st.markdown("#### Classification results")
                 met = st.session_state["semantic_train_metrics"]
                 x, y, z = st.columns(3); x.metric("Training pairs", met["n"]); y.metric("Duplicate labels", met["positive"]); z.metric("Training F1", f"{met['f1']:.3f}")
@@ -793,3 +772,95 @@ if page == NAV[6]:
                 st.dataframe(pred.sort_values("duplicate_probability", ascending=False), width="stretch", hide_index=True)
                 st.download_button("Download classified pairs", pred.to_csv(index=False), "semantic_duplicate_predictions.csv", "text/csv")
                 st.info("Predictions are review recommendations. Do not automatically delete or merge articles without human approval.")
+
+
+            # ------------------------------------------------ LLM review: reduce the pairs a human has to label
+            st.markdown("#### LLM review (fewer pairs for a human)")
+            st.write("Claude reads each uncertain pair and decides whether both articles report the same event, naming "
+                     "the duplicate pattern. Identical text (after normalisation) is settled by a rule and, once Logistic "
+                     "Regression is trained, pairs it scores as clearly different are settled by it. Only pairs the LLM "
+                     "marks below the chosen confidence go to the human queue. Your labels above are passed to the LLM "
+                     "as examples of your standard.")
+            st.caption(f"Model `{DEFAULT_MODEL}`, effort `{DEFAULT_EFFORT}` (set DQ_LLM_MODEL / DQ_LLM_EFFORT). "
+                       "Credentials: ANTHROPIC_API_KEY or an `ant auth login` profile. Article text is sent to the Anthropic API.")
+            q = st.columns(3)
+            max_llm = q[0].number_input("Max pairs sent to the LLM", 10, max(10, len(cand)), min(200, max(10, len(cand))), 10,
+                                        help="Cost control. Pairs over the cap go to the human queue.")
+            min_conf = q[1].selectbox("Accept LLM decisions at", ["high", "medium"], index=0,
+                                      help="Lower-confidence decisions go to the human queue.")
+            lr_reject = q[2].slider("LR auto-reject below", 0.0, 0.5, 0.10, 0.01, disabled="semantic_model" not in st.session_state,
+                                    help="Pairs the trained Logistic Regression scores below this are settled as not duplicate.")
+            if st.button("Run LLM review", key="run_semantic_llm", icon=":material/smart_toy:"):
+                try:
+                    lr_prob = None
+                    if "semantic_model" in st.session_state:
+                        lr_prob = semantic.predict_duplicate_probability(
+                            st.session_state["semantic_model"], cand.text_a, cand.text_b, cand.cosine_similarity)
+                    examples = select_examples(lab.rename(columns={"duplicate": "label"}), max_examples=12)
+                    judge = LLMDuplicateJudge(examples=examples, cache_path=os.environ.get("DQ_LLM_CACHE", os.path.join(HERE, "runs", "llm_judge_cache.jsonl")))
+                    bar = st.progress(0.0, text="Sending pairs to the LLM...")
+                    routed = route_pairs(cand, RoutingPolicy(lr_reject_below=lr_reject, min_llm_confidence=min_conf,
+                                                             max_llm_pairs=int(max_llm)),
+                                         lr_probability=lr_prob, judge=judge,
+                                         progress=lambda d, n: bar.progress(d / max(n, 1), text=f"LLM reviewed {d}/{n} pairs"))
+                    bar.empty()
+                    st.session_state["semantic_routed"] = routed
+                    st.session_state["semantic_llm_usage"] = vars(judge.usage)
+                except Exception as exc:
+                    if "authentication" in str(exc).lower() or type(exc).__name__ == "AuthenticationError":
+                        st.error("No working Anthropic credentials. Run `ant auth login` or set ANTHROPIC_API_KEY, "
+                                 "then restart the app.")
+                    else:
+                        st.error(f"LLM review failed: {exc}")
+            if "semantic_routed" in st.session_state:
+                routed = st.session_state["semantic_routed"]
+                summ = routing_summary(routed)
+                by = summ["decided_by"]
+                k = st.columns(5)
+                k[0].metric("Candidate pairs", summ["pairs"])
+                k[1].metric("Settled by rule", by.get("rule", 0))
+                k[2].metric("Settled by LR", by.get("logistic_regression", 0))
+                k[3].metric("Settled by LLM", by.get("llm", 0))
+                k[4].metric("Human queue", summ["needs_human"], f"{100 * summ['human_review_rate']:.0f}% of pairs",
+                            delta_color="off")
+                usage = st.session_state.get("semantic_llm_usage", {})
+                if usage:
+                    st.caption(f"LLM requests {usage['requests']}, input tokens {usage['input_tokens']:,}, output tokens "
+                               f"{usage['output_tokens']:,}, pairs served from cache {usage['cached_pairs']}."
+                               + (f" Errors: {'; '.join(usage['errors'][:3])}" if usage.get("errors") else ""))
+                st.markdown("##### Duplicate patterns found")
+                st.dataframe(pattern_summary(routed), width="stretch", hide_index=True)
+                show = ["row_a", "row_b", "cosine_similarity", "decision", "decided_by", "pattern", "llm_confidence",
+                        "llm_evidence", "text_a", "text_b"]
+                st.markdown("##### Human queue")
+                queue = routed[routed.decided_by == "human"]
+                if queue.empty:
+                    st.success("Every candidate pair was settled automatically.")
+                else:
+                    st.write("Pairs the LLM was not confident about (its suggestion is shown). Label them in the "
+                             "Human review table above.")
+                    st.dataframe(queue[[c for c in show if c in queue.columns]], width="stretch", hide_index=True)
+                with st.expander("All routed pairs"):
+                    st.dataframe(routed[[c for c in show if c in routed.columns]], width="stretch", hide_index=True)
+                st.download_button("Download routed pairs", routed.to_csv(index=False), "semantic_duplicate_routed.csv",
+                                   "text/csv")
+                if st.button("Copy LLM decisions into the review labels", key="accept_llm_labels",
+                             help="Adds the LLM's confident decisions as labels so Logistic Regression can be retrained on them. "
+                                  "Your own labels are kept."):
+                    merged = st.session_state["semantic_labels"].copy()
+                    llm_rows = routed[routed.decided_by == "llm"]
+                    blank = merged["duplicate"].astype(str).str.strip() == ""
+                    fill = blank & merged.index.isin(llm_rows.index)
+                    merged.loc[fill, "duplicate"] = np.where(llm_rows.loc[merged.index[fill], "decision"] == "duplicate", "1", "0")
+                    st.session_state["semantic_labels"] = merged
+                    st.session_state.pop("semantic_review_editor", None)
+                    st.rerun()
+                gold = load_semantic_gold() if name == "AG News semantic duplicate benchmark" else None
+                if gold is not None and dup_text_col == "Combined title + description":
+                    truth = {(min(a, b), max(a, b)): int(l) for a, b, l in zip(gold.row_a, gold.row_b, gold.label)}
+                    chk = routed.assign(truth=[truth.get((a, b)) for a, b in zip(routed.row_a, routed.row_b)])
+                    chk = chk[chk.truth.notna() & (chk.decided_by != "human")]
+                    if len(chk):
+                        acc = float(((chk.decision == "duplicate").astype(int) == chk.truth).mean())
+                        st.info(f"Benchmark check: {len(chk)} automatically settled pairs have a gold label; "
+                                f"{100 * acc:.1f}% of them were settled correctly.")
