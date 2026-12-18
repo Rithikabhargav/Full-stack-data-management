@@ -1,0 +1,5 @@
+pytest>=8
+httpx>=0.27
+# UI tests (tests/test_streamlit_app.py) use Streamlit's headless AppTest
+streamlit>=1.50
+altair>=5
